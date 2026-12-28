@@ -26,6 +26,7 @@ import androidx.viewbinding.ViewBinding;
 import com.fongmi.android.tv.App;
 import com.fongmi.android.tv.Product;
 import com.fongmi.android.tv.R;
+import com.fongmi.android.tv.api.SiteApi;
 import com.fongmi.android.tv.api.config.LiveConfig;
 import com.fongmi.android.tv.api.config.VodConfig;
 import com.fongmi.android.tv.api.config.WallConfig;
@@ -59,6 +60,7 @@ import com.fongmi.android.tv.ui.base.BaseActivity;
 import com.fongmi.android.tv.ui.custom.CustomRowPresenter;
 import com.fongmi.android.tv.ui.custom.CustomSelector;
 import com.fongmi.android.tv.ui.custom.CustomTitleView;
+import com.fongmi.android.tv.ui.custom.RecyclerSafe;
 import com.fongmi.android.tv.ui.dialog.ExitConfirmDialog;
 import com.fongmi.android.tv.ui.dialog.SiteDialog;
 import com.fongmi.android.tv.ui.presenter.FuncPresenter;
@@ -80,6 +82,7 @@ import com.fongmi.android.tv.web.WebHomeViewport;
 import com.github.catvod.crawler.SpiderDebug;
 import com.github.catvod.net.OkHttp;
 import com.github.catvod.utils.Json;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.common.collect.Lists;
 import com.google.gson.JsonObject;
 
@@ -115,6 +118,18 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
     private String webDefaultChromeMode = TV_FULL;
     private boolean webToolbarVisible = true;
     private boolean loadingHomeCategory;
+    private boolean mCallbackInvalidated;
+    private final Runnable mPrewarmWebRunnable = this::prewarmWebView;
+    private final Runnable mRequestPermissionRunnable = () -> {
+        if (!canAcceptConfigCallback()) return;
+        PermissionUtil.requestFile(this, allGranted -> {
+            if (canAcceptConfigCallback()) PermissionUtil.requestNotify(this);
+        });
+    };
+    private final Runnable mStartDlnaRunnable = () -> {
+        if (!canAcceptConfigCallback()) return;
+        DLNARendererService.start(this);
+    };
 
     private Site getHome() {
         return VodConfig.get().getHome();
@@ -158,10 +173,13 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
     }
 
     private void initAfterFirstFrame() {
+        if (!canAcceptConfigCallback()) return;
         SpiderDebug.log("startup", "home first frame cost=%sms", System.currentTimeMillis() - App.time());
-        App.post(this::initConfig, 80);
-        App.post(() -> PermissionUtil.requestFile(this, allGranted -> PermissionUtil.requestNotify(this)), 1800);
-        App.post(() -> DLNARendererService.start(this), 2500);
+        initConfig();
+        App.removeCallbacks(mRequestPermissionRunnable);
+        App.removeCallbacks(mStartDlnaRunnable);
+        App.post(mRequestPermissionRunnable, 1800);
+        App.post(mStartDlnaRunnable, 2500);
     }
 
     private void runAfterFirstFrame(Runnable runnable) {
@@ -186,8 +204,11 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         mBinding.recycler.addOnChildViewHolderSelectedListener(new OnChildViewHolderSelectedListener() {
             @Override
             public void onChildViewHolderSelected(@NonNull RecyclerView parent, @Nullable RecyclerView.ViewHolder child, int position, int subposition) {
-                updateToolbarVisibility(isTopRow(position));
-                if (mPresenter.isDelete()) setHistoryDelete(false);
+                RecyclerSafe.run(mBinding.recycler, () -> {
+                    int current = mBinding.recycler.getSelectedPosition();
+                    updateToolbarVisibility(isTopRow(current == RecyclerView.NO_POSITION ? position : current));
+                    if (mPresenter.isDelete()) setHistoryDelete(false);
+                });
             }
         });
         mBinding.typeRecycler.addOnChildViewHolderSelectedListener(new OnChildViewHolderSelectedListener() {
@@ -326,21 +347,31 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
 
     private void initConfig() {
         SpiderDebug.log("startup", "config load start cost=%sms", System.currentTimeMillis() - App.time());
-        VodConfig.get().init().load(getCallback());
+        VodConfig.get().init().startupLoad(getCallback());
         LiveConfig.get().init().load();
         WallConfig.get().init();
+    }
+
+    boolean canAcceptConfigCallback() {
+        return !mCallbackInvalidated && !isFinishing() && !isDestroyed();
+    }
+
+    Callback getCallbackForTest() {
+        return getCallback();
     }
 
     private Callback getCallback() {
         return new Callback() {
             @Override
             public void success() {
+                if (!canAcceptConfigCallback()) return;
                 SpiderDebug.log("startup", "config load success cost=%sms", System.currentTimeMillis() - App.time());
                 showContent();
             }
 
             @Override
             public void error(String msg) {
+                if (!canAcceptConfigCallback()) return;
                 SpiderDebug.log("startup", "config load error cost=%sms msg=%s", System.currentTimeMillis() - App.time(), msg);
                 Notify.show(msg);
                 showContent();
@@ -349,6 +380,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
     }
 
     private void showContent() {
+        if (!canAcceptConfigCallback()) return;
         SpiderDebug.log("startup", "home showContent start cost=%sms", System.currentTimeMillis() - App.time());
         mBinding.progressLayout.showContent();
         checkAction(getIntent());
@@ -358,12 +390,13 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         getHistory();
         getVideo();
         setFocus();
-        App.post(this::prewarmWebView, 1500);
+        App.removeCallbacks(mPrewarmWebRunnable);
+        App.post(mPrewarmWebRunnable, 1500);
         SpiderDebug.log("startup", "home showContent end cost=%sms", System.currentTimeMillis() - App.time());
     }
 
     private void prewarmWebView() {
-        if (isFinishing() || mWeb != null) return;
+        if (!canAcceptConfigCallback() || mWeb != null) return;
         boolean hasWebHome = VodConfig.get().getSites().stream().anyMatch(Site::hasHomePage);
         if (!hasWebHome) return;
         SpiderDebug.log("startup", "webview prewarm start cost=%sms", System.currentTimeMillis() - App.time());
@@ -375,6 +408,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         LiveConfig.load(Config.find(url, 1), new Callback() {
             @Override
             public void success() {
+                if (!canAcceptConfigCallback()) return;
                 LiveActivity.start(getActivity());
             }
         });
@@ -519,6 +553,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
     public void onConfigEvent(ConfigEvent event) {
         switch (event.type()) {
             case VOD:
+                ImgUtil.clearFailed();
                 RefreshEvent.history();
                 RefreshEvent.home();
                 setLogo();
@@ -586,11 +621,13 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         return new Callback() {
             @Override
             public void success() {
+                if (!canAcceptConfigCallback()) return;
                 onCastEvent(event);
             }
 
             @Override
             public void error(String msg) {
+                if (!canAcceptConfigCallback()) return;
                 Notify.show(msg);
             }
         };
@@ -640,6 +677,10 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
 
     @Override
     public void onItemClick(History item) {
+        if (!SiteApi.PUSH.equals(item.getSiteKey()) && VodConfig.get().getSite(item.getSiteKey()).isEmpty()) {
+            CollectActivity.start(this, item.getVodName());
+            return;
+        }
         VideoActivity.start(this, item.getSiteKey(), item.getVodId(), item.getVodName(), item.getVodPic(), null, item.getWallPic());
     }
 
@@ -653,9 +694,21 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
 
     @Override
     public boolean onLongClick() {
-        if (mPresenter.isDelete()) clearHistory();
-        else setHistoryDelete(true);
+        if (mPresenter.isDelete()) confirmClearHistory();
+        else {
+            setHistoryDelete(true);
+            Notify.show("单按删除单条，再次长按可清空全部，按返回退出");
+        }
         return true;
+    }
+
+    private void confirmClearHistory() {
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("清空观看记录")
+                .setMessage("确定要清空全部最近观看记录吗？")
+                .setNegativeButton(android.R.string.cancel, (d, w) -> setHistoryDelete(false))
+                .setPositiveButton(android.R.string.ok, (d, w) -> clearHistory())
+                .show();
     }
 
     @Override
@@ -677,16 +730,19 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         VodConfig.get().clear().config(getConfig()).load(new Callback() {
             @Override
             public void start() {
+                if (!canAcceptConfigCallback()) return;
                 mBinding.progressLayout.showProgress();
             }
 
             @Override
             public void success() {
+                if (!canAcceptConfigCallback()) return;
                 showContent();
             }
 
             @Override
             public void error(String msg) {
+                if (!canAcceptConfigCallback()) return;
                 Notify.show(msg);
                 showContent();
             }
@@ -800,16 +856,32 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         else finishAffinity();
     }
 
+    static boolean shouldReleaseServicesOnDestroy(boolean finishing, boolean changingConfigurations, boolean playbackRunning, boolean anotherActivityActive) {
+        return finishing && !changingConfigurations && !playbackRunning && !anotherActivityActive;
+    }
+
     @Override
     protected void onDestroy() {
+        mCallbackInvalidated = true;
+        App.removeCallbacks(mPrewarmWebRunnable);
+        App.removeCallbacks(mRequestPermissionRunnable);
+        App.removeCallbacks(mStartDlnaRunnable);
         if (mWeb != null) mWeb.destroy();
-        DLNARendererService.stop(this);
-        LiveConfig.get().clear();
-        VodConfig.get().clear();
-        AppDatabase.backup();
-        OkHttp.get().clear();
-        Source.get().exit();
-        Server.get().stop();
+        if (mClock != null) mClock.release();
+        boolean recreating = isChangingConfigurations();
+        boolean anotherActivityActive = App.activity() != null && App.activity() != this;
+        boolean genuineExit = shouldReleaseServicesOnDestroy(isFinishing(), recreating, PlaybackService.isRunning(), anotherActivityActive);
+        if (genuineExit) {
+            DLNARendererService.stop(this);
+            LiveConfig.get().clear();
+            VodConfig.get().clear();
+            AppDatabase.backup();
+            OkHttp.get().clear();
+            Source.get().exit();
+            Server.get().stop();
+        } else if (!recreating && isFinishing()) {
+            AppDatabase.backup();
+        }
         super.onDestroy();
     }
 
